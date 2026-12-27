@@ -6,7 +6,8 @@
 ## Как пользоваться
 
 1. Включите приставку. Компьютер и приставка должны быть в **одной сети Wi-Fi**.
-2. Запустите `dist\TVTranslate\TVTranslate.exe`. Папку можно перенести куда угодно, но только целиком.
+2. Скачайте архив из раздела [Releases](https://github.com/viktormtn/TVTranslate/releases), распакуйте его целиком
+   и запустите `TVTranslate.exe`.
 3. При первом запуске Windows спросит о доступе к сети. Нажмите **«Разрешить»**, иначе телевизор не получит видео.
 4. Перетащите фильм или папку с сериалом в окно и нажмите «Смотреть».
 
@@ -46,6 +47,9 @@ Chromecast на приставке берёт свой проигрывател�
     .venv\Scripts\python main.py             # запуск
     .venv\Scripts\python tests\run_tests.py  # проверка с имитатором приставки
     .\build.ps1                              # сборка exe
+
+Релиз собирает GitHub: опишите изменения в `RELEASE.md` и отправьте метку версии, например
+`git tag v1.0.0` и `git push origin v1.0.0`.
 
 В папке `ffmpeg` нужны `ffmpeg.exe`, `ffprobe.exe` и их DLL: сборка win64-gpl-shared
 с https://github.com/BtbN/FFmpeg-Builds/releases.

@@ -1,0 +1,15 @@
+В архив с программой входят сторонние компоненты.
+
+FFmpeg — GNU GPL версии 3, текст в ffmpeg\LICENSE.txt. Программа запускает его отдельным процессом и не изменяет.
+  Сборка:         https://github.com/BtbN/FFmpeg-Builds (вариант win64-gpl-shared, ветка 9.1)
+  Исходный код:   https://github.com/FFmpeg/FFmpeg (точную ревизию показывает команда ffmpeg.exe -version)
+
+Qt и PySide6 — GNU LGPL версии 3. Библиотеки лежат отдельными файлами в папке _internal, их можно заменить своими.
+  Исходный код:   https://code.qt.io, https://pypi.org/project/PySide6-Essentials/
+
+Python — лицензия PSF, https://docs.python.org/3/license.html
+PyChromecast, casttube, ifaddr, urllib3, charset-normalizer — лицензия MIT
+zeroconf — GNU LGPL версии 2.1, https://github.com/python-zeroconf/python-zeroconf
+protobuf, idna — лицензия BSD
+certifi — лицензия MPL 2.0
+requests — лицензия Apache 2.0
