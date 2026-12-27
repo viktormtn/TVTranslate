@@ -250,10 +250,17 @@ heavy = make("Тяжёлый.mkv", *video("1280x720", 120), *tone(440, 120), "-v
              "-c:a", "aac")
 heavy_avi = make("Тяжёлый.avi", "-i", heavy, "-c:v", "mpeg4", "-q:v", "2", "-c:a", "libmp3lame")
 session = lambda: window.streamer.session  # noqa: E731
+
+
+def forget_speed() -> None:
+    """Новый замер скорости: недокачанный при прежней скорости сегмент допишется в старый."""
+    window.streamer.server.meter = stream.Meter()
+
+
 window.play_path(heavy_avi)
 step("тяжёлый фильм пошёл", playing)
 count, tv.bandwidth = len(tv.loads), 6_000_000
-window.streamer.server.meter._done.clear()
+forget_speed()
 step("сеть просела — битрейт снижен на ходу", lambda: session().rate < 4_500_000, 60)
 wait(lambda: False, 12)
 stalls = tv.stalls
@@ -265,8 +272,9 @@ check("фильм при этом не перезапускался", len(tv.loa
 check("зритель видит, что происходит", says("Подстраиваюсь")(), window.message.text())
 low, tv.bandwidth = session().rate, 0
 session().rate_at -= 60
-window.streamer.server.meter._done.clear()
+forget_speed()
 step("сеть наладилась — битрейт вырос", lambda: session().rate > low * 1.4, 40)
+forget_speed()
 window.play_path(heavy)
 step("тяжёлый фильм без перекодирования", lambda: playing() and session().plan.copy)
 count, tv.bandwidth = len(tv.loads), 5_000_000
@@ -275,7 +283,7 @@ step("сеть не тянет исходное видео — включило�
 check("с того же места", tv.loads[-1]["currentTime"] > 5, tv.loads[-1]["currentTime"])
 tv.bandwidth = 0
 window.streamer.no_copy.clear()
-window.streamer.server.meter._done.clear()
+forget_speed()
 window.play_path(film, 20)
 step("фильм пошёл", playing)
 wait(lambda: False, 3)
