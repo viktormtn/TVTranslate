@@ -1,0 +1,7 @@
+.venv/
+build/
+dist/
+ffmpeg/
+__pycache__/
+*.spec
+icon.ico
