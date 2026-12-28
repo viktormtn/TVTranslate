@@ -8,6 +8,7 @@ import logging.handlers
 import math
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -157,10 +158,10 @@ class Streamer(QObject):
 
     post = Signal(object)          # выполнить функцию в потоке окна
     status = Signal(str)
-    failed = Signal(str)
-    started = Signal(str, str)     # путь, пояснение
-    ended = Signal(str, str, int)  # путь, причина, номер команды «играть»
-    subs_ready = Signal(str, str)  # путь, ключ дорожки: субтитры, которых не стали дожидаться
+    failed = Signal(str, int)      # текст, номер команды «играть» (0 — не удалась другая команда)
+    started = Signal(str, str, int)      # путь, пояснение, номер команды «играть»
+    ended = Signal(str, str, int)        # путь, причина, номер команды «играть»
+    subs_ready = Signal(str, str, bool)  # путь, ключ дорожки, вшивать ли: субтитры, которых не стали дожидаться
     devices_changed = Signal()
 
     def __init__(self):
@@ -177,7 +178,8 @@ class Streamer(QObject):
         self.session: Session | None = None
         self.path: str | None = None
         self.no_copy: dict[str, str] = {}   # файлы, которые отдаём только с перекодированием, и почему
-        self.request = 0                 # номер последней команды «играть»
+        self.numbers = 0                 # сколько номеров уже выдано
+        self.request = 0                 # номер последнего желания пользователя: «играть» или «стоп»
         self.playing = 0                 # номер команды, по которой идёт текущий фильм
         self.infos: dict[str, media.MediaInfo] = {}
 
@@ -185,48 +187,56 @@ class Streamer(QObject):
     def _run_posted(self, fn) -> None:
         fn()
 
-    def run(self, fn, *args) -> None:
+    def begin(self) -> int:
+        """Номер нового желания пользователя. Всё, что готовилось до него, запускать уже не нужно."""
+        self.numbers += 1
+        self.request = self.numbers
+        return self.request
+
+    def run(self, fn, *args, request: int = 0) -> None:
         """Команда приставке; ошибки показываются пользователю."""
         def job():
             try:
                 fn(*args)
             except (CastError, media.MediaError) as error:
-                self.failed.emit(str(error))
+                self.failed.emit(str(error), request)
             except Exception as error:
                 log.exception("command failed")
-                self.failed.emit(f"Ошибка связи с приставкой: {error}")
+                self.failed.emit(f"Ошибка связи с приставкой: {error}", request)
         self.commands.submit(job)
 
     def info(self, path: str) -> media.MediaInfo:
-        if path not in self.infos:
-            self.infos[path] = media.probe(path)
+        known = self.infos.get(path)
+        if not known or known.stamp != media.stamp(path):   # файл могли докачать или заменить
+            info = media.probe(path)
+            keys = {s.key for s in info.subs}
+            info.subs += [s for s in known.subs if s.path and s.key not in keys] if known else []
+            self.infos[path] = info
         return self.infos[path]
 
-    def play(self, path: str, device: Device, quality: str, audio: int | None, sub: str | None, burn: bool,
-             position: float, paused: bool = False) -> None:
-        self.request += 1
-        self.run(self._play, self.request, path, device, quality, audio, sub, burn, position, paused)
+    def play(self, request: int, path: str, device: Device, quality: str, audio: int | None, sub: str | None,
+             burn: bool, position: float, paused: bool = False) -> None:
+        self.run(self._play, request, path, device, quality, audio, sub, burn, position, paused, request=request)
 
     def _play(self, request: int, path: str, device: Device, quality: str, audio_index: int | None,
               sub_key: str | None, burn: bool, position: float, paused: bool) -> None:
         if request != self.request:
             return  # пользователь уже выбрал другое
         self.status.emit("Готовлю видео…")
-        info = self.info(path)
+        info = self.infos[path]
         audio = next((a for a in info.audios if a.index == audio_index), info.audios[0] if info.audios else None)
         sub = next((s for s in info.subs if s.key == sub_key), None)
         vtt = burn_file = None
-        wanted = burn = bool(sub and (burn or sub.is_image))
+        burn = bool(sub and (burn or sub.is_image))
         late = ""
         if sub and not sub.is_image:
             self.status.emit("Достаю субтитры из файла…")
-            name = self._text_subs(info, sub, burn)
+            name, reading = self._text_subs(info, sub, burn)
             if name:
                 vtt, burn_file = (None, name) if burn else (name, None)
             else:
                 sub, burn = None, False
-                late = "" if self.subs[info.path, sub_key, wanted].done() \
-                    else ". Субтитры ещё читаются из файла, появятся чуть позже"
+                late = ". Субтитры ещё читаются из файла, появятся чуть позже" if reading else ""
         plan = media.make_plan(info, media.QUALITIES[quality], audio, sub if burn else None, burn_file,
                                self.no_copy.get(path, ""), self.server.meter.speed() if self.server else None)
         position = min(max(position, 0.0), max(info.duration - 5, 0.0))
@@ -240,6 +250,8 @@ class Streamer(QObject):
             self.status.emit(f"Подключаюсь к «{device.name}»…")
             self.player.connect(device, self.discovery.zconf)
             address = address_for(device.host)
+            if request != self.request:   # подключение бывает долгим: за это время могли нажать «Стоп»
+                return session.close()
             if self.server and self.server.host != address:
                 self._close_session()
                 self.server.stop()
@@ -266,35 +278,39 @@ class Streamer(QObject):
         else:
             encoder = ff.ENCODER_NAMES.get(session.encoder, session.encoder)
             note = f"Перекодирование на лету ({encoder}): {plan.reason}"
-        self.started.emit(path, note + late)
+        self.started.emit(path, note + late, request)
 
-    def _text_subs(self, info: media.MediaInfo, sub: media.SubTrack, burn: bool, patience: float = 12.0) -> str | None:
-        """Имя файла субтитров. Из большого файла они достаются минутами: тогда фильм начинаем без них."""
-        key = (info.path, sub.key, burn)
+    def _text_subs(self, info: media.MediaInfo, sub: media.SubTrack, burn: bool,
+                   patience: float = 12.0) -> tuple[str | None, bool]:
+        """Имя файла субтитров и читаются ли они ещё.
+
+        Из большого файла они достаются минутами: тогда фильм начинаем без них.
+        """
+        key = (info.path, sub.key, burn, media.stamp(sub.path or info.path))   # исправленный файл читаем заново
         job = self.subs.get(key)
         known = bool(job)      # повторный запуск того же фильма: второй раз не ждём и не жалуемся
         if not job:
             job = self.subs[key] = self.extractor.submit(media.extract_subs, info, sub, self.workdir, burn)
         try:
-            return job.result(timeout=0.5 if known else patience)
+            return job.result(timeout=0.5 if known else patience), False
         except media.MediaError:
             if known:
-                return None
+                return None, False
             raise
         except TimeoutError:
             if known:
-                return None
+                return None, True
             def finished(done: Future) -> None:
                 if not done.cancelled():
                     if done.exception():
-                        self.failed.emit(str(done.exception()))
+                        self.failed.emit(str(done.exception()), 0)
                     else:
-                        self.subs_ready.emit(info.path, sub.key)
+                        self.subs_ready.emit(info.path, sub.key, burn)
             job.add_done_callback(finished)
-            return None
+            return None, True
 
     def stop(self) -> None:
-        self.request += 1
+        self.begin()
         self.run(self._stop)
 
     def _stop(self) -> None:
@@ -312,7 +328,7 @@ class Streamer(QObject):
         self.ended.emit(self.path or "", reason, self.playing)
 
     def shutdown(self) -> None:
-        self.request += 1
+        self.begin()
         done = self.commands.submit(self._stop)
         try:
             done.result(timeout=5)
@@ -341,6 +357,7 @@ class MainWindow(QMainWindow):
         self.streamer = Streamer()
         self.choices: dict[str, dict] = {}     # путь -> {"audio": индекс, "sub": ключ}
         self.last_pick: dict[str, tuple[str, str] | None] = {"audio": None, "sub": None}
+        self.pending: tuple[str, float, bool] | None = None   # что готовится к запуску: путь, место, на паузе ли
         self.hold_until = 0.0                  # после перемотки ждём подтверждения приставки
         self.loading_since = 0.0
         self.position = 0.0
@@ -550,9 +567,10 @@ class MainWindow(QMainWindow):
     def add_paths(self, paths: list[str]) -> None:
         have = {self.list.item(i).data(PATH_ROLE) for i in range(self.list.count())}
         first = None
+        paths = [os.path.abspath(path) for path in paths]   # ffmpeg работает в другой папке
         for path in map(Path, paths):
             if path.is_dir():
-                found = sorted((f for f in path.rglob("*") if f.suffix.lower() in media.VIDEO_EXTENSIONS),
+                found = sorted((f for f in path.rglob("*") if f.suffix.lower() in media.VIDEO_EXTENSIONS and f.is_file()),
                                key=lambda f: str(f).lower())
             else:
                 found = [path]
@@ -651,7 +669,7 @@ class MainWindow(QMainWindow):
         self.store.data["quality"] = self.quality_box.currentData()
         self.store.data["burn"] = self.burn_box.isChecked()
         self.store.save()
-        self.restart_if_playing(self.streamer.path)
+        self.restart_if_playing(self.pending[0] if self.pending else self.streamer.path)
 
     def pick_subs(self) -> None:
         info = self.streamer.infos.get(self.shown or "")
@@ -670,7 +688,11 @@ class MainWindow(QMainWindow):
     # -------------------------------------------------------- воспроизведение
 
     def restart_if_playing(self, path: str | None) -> None:
-        if path and self.streamer.player.active and self.streamer.path == path:
+        """Применяет новые настройки к фильму, который идёт или только готовится к запуску."""
+        if self.pending:
+            if self.pending[0] == path:
+                self.play_path(*self.pending)
+        elif path and self.streamer.player.active and self.streamer.path == path:
             self.play_path(path, self.position, self.streamer.player.state().state == "PAUSED")
 
     def play_item(self, item: QListWidgetItem | None) -> None:
@@ -696,6 +718,8 @@ class MainWindow(QMainWindow):
         if not device:
             return self.say("Приставка не выбрана. Нажмите «Найти заново» или укажите её IP-адрес.")
         self.store.data["device"] = device.host
+        request = self.streamer.begin()
+        self.pending = path, position, paused
         self.position = position
         self.hold_until = math.inf             # пока новый фильм не пошёл, время прежнего нас не касается
         self.loading_since = time.monotonic()
@@ -704,22 +728,23 @@ class MainWindow(QMainWindow):
         self.now.setText(Path(path).name)
 
         def ready():
+            if request != self.streamer.request:
+                return  # пока файл читался, выбрали другой или нажали «Стоп»
             info = self.streamer.infos[path]
             choice = self.choice(info)
             if self.shown == path:
                 self.show_tracks()
-            self.streamer.play(path, device, self.quality_box.currentData(), choice["audio"], choice["sub"],
+            self.streamer.play(request, path, device, self.quality_box.currentData(), choice["audio"], choice["sub"],
                                self.burn_box.isChecked(), position, paused)
 
         def read():
             try:
                 self.streamer.info(path)
                 self.streamer.post.emit(ready)
-            except media.MediaError as error:
-                self.streamer.failed.emit(f"{Path(path).name}: {error}")
             except Exception as error:
-                log.exception("probe %s", path)
-                self.streamer.failed.emit(f"{Path(path).name}: {error}")
+                if not isinstance(error, media.MediaError):
+                    log.exception("probe %s", path)
+                self.streamer.failed.emit(f"{Path(path).name}: {error}", request)
         self.say("Читаю файл…")
         self.streamer.readers.submit(read)
 
@@ -763,21 +788,38 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------------- события
 
-    def on_started(self, path: str, note: str) -> None:
-        self.say(note)
-        self.hold_until = 0.0
+    def on_started(self, path: str, note: str, request: int) -> None:
+        if not self.streamer.player.active:
+            return  # фильм уже остановлен или не принят приставкой, об этом сказано
         self.slider.setMaximum(int(self.streamer.infos[path].duration))
         self.total_label.setText(clock(self.streamer.infos[path].duration))
+        if request >= self.streamer.request:   # больше бывает, если выбранный следом файл успел не прочитаться
+            self.streamer.request = request
+            self.pending = None
+            self.hold_until = 0.0
+            self.now.setText(Path(path).name)
+            self.say(note)
 
-    def on_failed(self, text: str) -> None:
+    def on_failed(self, text: str, request: int) -> None:
+        streamer = self.streamer
+        if request and request != streamer.request:
+            return log.info("outdated command failed: %s", text)
         self.say(text)
-        self.hold_until = 0.0
-        if not self.streamer.player.active:
+        if request:
+            self.pending = None
+            self.hold_until = 0.0
+            streamer.request = streamer.playing   # остаёмся с прежним фильмом, если он ещё идёт
+            if streamer.player.active:
+                self.now.setText(Path(streamer.path or "").name)
+                self.position = streamer.player.state().position
+                self.show_position()
+        if not streamer.player.active and not self.pending:
             self.idle(text)
+            streamer.run(streamer._close_session)   # прежний фильм мог кончиться, пока готовился новый
 
     def on_ended(self, path: str, reason: str, request: int) -> None:
         log.info("ended: %s %s", reason, path)
-        if request != self.streamer.request:
+        if request < self.streamer.request:
             return  # уже запускается что-то другое
         session = self.streamer.session
         if reason == "FINISHED" and session and session.ends_at is not None \
@@ -787,6 +829,7 @@ class MainWindow(QMainWindow):
         elif reason == "FINISHED":
             self.store.positions.pop(path, None)
             self.store.save()
+            self.position = 0.0   # иначе переход к следующему файлу запомнит место в этом
             item = self.item_for(path)
             if item and self.list.item(self.list.row(item) + 1):
                 return self.play_next()
@@ -818,9 +861,9 @@ class MainWindow(QMainWindow):
         self.resumes.append(now)
         return True
 
-    def on_subs_ready(self, path: str, key: str) -> None:
+    def on_subs_ready(self, path: str, key: str, burn: bool) -> None:
         info = self.streamer.infos.get(path)
-        if info and self.choice(info)["sub"] == key:
+        if info and self.choice(info)["sub"] == key and self.burn_box.isChecked() == burn:
             self.restart_if_playing(path)
 
     def watch_network(self, state: str) -> None:
@@ -836,7 +879,7 @@ class MainWindow(QMainWindow):
                 player.give_up("LOST")
             return
         self.reconnecting_since = 0.0
-        if not session or streamer.playing != streamer.request:
+        if not session or streamer.playing < streamer.request:
             return
         if state == "PLAYING":
             self.played_since = self.played_since or now
@@ -879,6 +922,7 @@ class MainWindow(QMainWindow):
 
     def idle(self, text: str) -> None:
         self.say(text)
+        self.pending = None
         self.now.setText("Ничего не воспроизводится")
         self.slider.setRange(0, 0)
         self.position = 0.0
@@ -902,8 +946,9 @@ class MainWindow(QMainWindow):
         active = self.streamer.player.active
         self.play_button.setIcon(self.pause_icon if playing else self.play_icon)
         self.play_button.setText("Пауза" if playing else "Продолжить" if state.state == "PAUSED" else "Смотреть")
-        for widget in (self.stop_button, self.back_button, self.forward_button, self.next_button, self.volume):
+        for widget in (self.back_button, self.forward_button, self.next_button, self.volume):
             widget.setEnabled(active)
+        self.stop_button.setEnabled(active or bool(self.pending))   # запуск, который затянулся, можно отменить
         reconnecting = self.streamer.player.reconnecting
         if reconnecting != self.was_reconnecting:
             self.was_reconnecting = reconnecting
@@ -950,6 +995,24 @@ class MainWindow(QMainWindow):
         event.accept()
 
 
+def check_build() -> int:
+    """Проверка сборки без окна и сети: ffmpeg и ffprobe лежат рядом с программой и запускаются."""
+    if sys.platform == "win32":
+        ctypes.windll.kernel32.SetErrorMode(1)   # если не хватает DLL, нужен код ошибки, а не окно Windows
+    try:
+        for tool in (ff.ffmpeg(), ff.ffprobe()):
+            if getattr(sys, "frozen", False) and not Path(tool).is_relative_to(Path(sys.executable).parent):
+                raise FileNotFoundError(f"{Path(tool).name} взят не из сборки: {tool}")
+            code = ff.run([tool, "-version"], timeout=60).returncode
+            if code:
+                raise OSError(f"{tool} завершился с кодом {code:#x}")
+    except (OSError, subprocess.TimeoutExpired) as error:
+        log.error("check: %s", error)
+        return 1
+    log.info("check: encoder=%s libplacebo=%s addresses=%s", ff.best_encoder(), ff.has_libplacebo(), local_addresses())
+    return 0
+
+
 def main() -> int:
     DATA.mkdir(parents=True, exist_ok=True)
     handler = logging.handlers.RotatingFileHandler(DATA / "log.txt", maxBytes=1_000_000, backupCount=1, encoding="utf-8")
@@ -958,14 +1021,13 @@ def main() -> int:
         ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP)
     app = QApplication(sys.argv)
     app.setApplicationName(APP)
+    if "--check" in sys.argv:
+        return check_build()
     try:
         ff.ffmpeg(), ff.ffprobe()
     except FileNotFoundError as error:
         QMessageBox.critical(None, APP, str(error))
         return 1
-    if "--check" in sys.argv:  # проверка сборки: всё ли на месте, без окна и сети
-        log.info("check: encoder=%s libplacebo=%s addresses=%s", ff.best_encoder(), ff.has_libplacebo(), local_addresses())
-        return 0
     window = MainWindow(Store(DATA / "settings.json"))
     window.show()
     window.add_paths([arg for arg in sys.argv[1:] if Path(arg).exists()])

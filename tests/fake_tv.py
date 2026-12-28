@@ -145,10 +145,9 @@ class FakeTv:
         elif message.namespace.endswith("cast.media"):
             if kind == "LOAD":
                 return self._load(data, request)
-            if kind == "PLAY":
-                self._set("PLAYING")
-            elif kind == "PAUSE":
-                self._set("PAUSED")
+            if kind in ("PLAY", "PAUSE"):
+                self.paused = kind == "PAUSE"
+                self._set("PAUSED" if self.paused else "PLAYING")
             elif kind == "SEEK":
                 self.paused = self.state == "PAUSED" and data.get("resumeState") != "PLAYBACK_START"
                 self._set("BUFFERING", data["currentTime"])

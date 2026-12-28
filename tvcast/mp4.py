@@ -1,6 +1,7 @@
 """MP4 без сторонних библиотек: список ключевых кадров файла и нарезка потока ffmpeg на сегменты HLS."""
 from __future__ import annotations
 
+import math
 import struct
 from bisect import bisect_right
 from collections import deque
@@ -46,12 +47,13 @@ def _box(kind: bytes, *parts: bytes) -> bytes:
 
 
 EMPTY = _box(b"styp", b"msdh", bytes(4))   # сегмент без кадров
+SILENCE = bytes.fromhex("21100000001c")   # тишина: такой кадр выдаёт кодировщик AAC в ffmpeg для стерео
 
 
 # ---------------------------------------------------------------- ключевые кадры файла
 
-def file_keyframes(path: str) -> list[float]:
-    """Времена показа ключевых кадров первой видеодорожки по таблицам moov, без чтения самого видео."""
+def file_keyframes(path: str, number: int = 0) -> list[float]:
+    """Времена показа ключевых кадров видеодорожки (number — какой по счёту) по таблицам moov, без чтения самого видео."""
     with open(path, "rb") as f:
         at = 0
         while True:
@@ -73,12 +75,13 @@ def file_keyframes(path: str) -> list[float]:
     _, _, start, end = next(boxes(moov))
     movie = _find(moov, start, end, b"mvhd")
     movie_scale = struct.unpack_from(">I", moov, movie[0] + (20 if moov[movie[0]] else 12))[0]
+    videos = []
     for kind, _, a, b in boxes(moov, start, end):
         if kind == b"trak":
             handler = _find(moov, a, b, b"mdia", b"hdlr")
             if handler and moov[handler[0] + 8:handler[0] + 12] == b"vide":
-                return _track_keyframes(moov, a, b, movie_scale)
-    return []
+                videos.append((a, b))
+    return _track_keyframes(moov, *videos[number], movie_scale)
 
 
 def _track_keyframes(moov: bytes, a: int, b: int, movie_scale: int) -> list[float]:
@@ -199,6 +202,11 @@ def only_track(data: bytes, track: int) -> bytes:
     return bytes(out) or EMPTY
 
 
+def _signed(length: int) -> int:
+    """Отрицательную длительность кадра ffmpeg пишет как беззнаковую."""
+    return length - (1 << 32 if length >> 31 else 0)
+
+
 def _shifted(samples: list[Sample], first: int, last: int) -> list[Sample]:
     """Сдвигает время декодирования на first в начале и на last в конце, время показа не меняется.
 
@@ -208,7 +216,7 @@ def _shifted(samples: list[Sample], first: int, last: int) -> list[Sample]:
     for n, (length, _, show) in enumerate(samples):
         new = max(new, old + first + (last - first) * n // len(samples)) if n else first
         times.append((new, old + show - new))
-        old += length - (1 << 32 if length >> 31 else 0)   # ffmpeg пишет отрицательную длительность как беззнаковую
+        old += _signed(length)
         new += 1
     end = max(new, old + last)
     ends = [time for time, _ in times[1:]] + [end]
@@ -244,6 +252,7 @@ class Mp4Cutter:
         self.moof: tuple[int, int, list[Sample]] | None = None
         self.open: deque[_Open] = deque()
         self.sound: deque[tuple[float, bytes]] = deque()
+        self.sound_end: float | None = None   # докуда звук уже отдан
 
     def feed(self, data: bytes) -> list[tuple[int, bytes]]:
         self.tail += data
@@ -296,16 +305,42 @@ class Mp4Cutter:
                 last = following.shift
             out.append(_fragment(number, VIDEO_TRACK, time + segment.shift,
                                  _shifted(samples, segment.shift, last), data))
-        half = AAC_FRAME / AUDIO_RATE / 2
-        while self.sound and self.sound[0][0] < (segment.start if segment.number else 0) - half:
-            self.sound.popleft()
-        frames = []
-        while self.sound and (not following or self.sound[0][0] < following.start - half):
-            frames.append(self.sound.popleft())
-        if frames:
-            out.append(_fragment(number + 1, AUDIO_TRACK, round(frames[0][0] * AUDIO_RATE),
-                                 [(AAC_FRAME, len(data), 0) for _, data in frames], b"".join(data for _, data in frames)))
+        if self.has_audio and segment.video:
+            at, frames = self._sound(segment, following)
+            if frames:
+                out.append(_fragment(number + 1, AUDIO_TRACK, round(at * AUDIO_RATE),
+                                     [(AAC_FRAME, len(data), 0) for data in frames], b"".join(frames)))
         return segment.number, b"".join(out) or EMPTY
+
+    def _sound(self, segment: _Open, following: _Open | None) -> tuple[float, list[bytes]]:
+        """Кадры звука сегмента и время первого из них.
+
+        Звук бывает короче видео или начинается позже. Сегмент без звука остановил бы проигрыватель,
+        поэтому всюду, где есть картинка, недостающее заполняем тишиной.
+        """
+        step = AAC_FRAME / AUDIO_RATE
+
+        def missing(at: float, until: float) -> int:
+            return max(0, math.ceil((until - at - 0.0001) / step - 0.5))
+
+        begin = segment.start if segment.number else 0.0
+        if following:
+            end = following.start
+        else:
+            time, samples, _ = segment.video[-1]
+            end = (time + segment.shift + sum(_signed(length) for length, _, _ in samples)) / VIDEO_SCALE
+        while self.sound and self.sound[0][0] < begin - step / 2:
+            self.sound.popleft()
+        at, frames = begin if self.sound_end is None else self.sound_end, []
+        if self.sound and self.sound[0][0] < end - step / 2:
+            first = self.sound[0][0]
+            frames = [SILENCE] * missing(at, first)
+            at = first - len(frames) * step
+        while self.sound and (self.sound[0][0] < end - step / 2 or frames and not following):
+            frames.append(self.sound.popleft()[1])
+        frames += [SILENCE] * missing(at + len(frames) * step, end)
+        self.sound_end = at + len(frames) * step
+        return at, frames
 
     def finish(self) -> list[tuple[int, bytes]]:
         done = [self._close() for _ in range(len(self.open))]

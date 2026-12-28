@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -71,6 +72,10 @@ x265 = lambda name, *args: make(name, *video("1280x720", 40), *tone(440, 40), "-
 hevc = x265("hevc.mkv")
 hevc10 = x265("hevc10.mp4", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1")
 hdr = x265("hdr.mkv", "-vf", "format=yuv420p10le,setparams=color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc")
+pair = [make(f"pair{ext}", *video("320x180", 31), "-map", "0:v", "-map", "0:v", "-c:v", "libx264", "-sc_threshold", "0",
+             "-g:v:0", "144", "-g:v:1", "240", "-disposition:v:0", "0", "-disposition:v:1", "default") for ext in (".mp4", ".mkv")]
+quiet = make("quiet.mp4", *video("320x180", 42), *tone(440, 8), "-c:v", "libx265", "-preset", "ultrafast", "-x265-params",
+             "log-level=error:keyint=144", "-tag:v", "hvc1", "-c:a", "aac")
 (work / "broken.avi").write_bytes(os.urandom(50_000))
 
 print("— Поток: после перемотки сегменты те же, что и при непрерывном просмотре")
@@ -92,6 +97,22 @@ for path, copied in ((film, True), (mp4, True), (avi, False), (ts, False), (hevc
     check(f"{name}: звук рядом с картинкой", sound and picture and abs(sound[0] - picture[0]) < 0.7, (sound[:1], picture[:1]))
     linear.close()
     jumped.close()
+
+for path in pair:
+    info = media.probe(path)
+    session = stream.Session(media.make_plan(info, media.QUALITIES["high"], None), str(work))
+    first = [min(times(session, k, "v"), default=-1) for k in range(len(session.plan.bounds))]
+    check(f"{Path(path).suffix}, основная видеодорожка вторая: сегменты начинаются вовремя", session.plan.copy
+          and all(abs(a - b) < 0.05 for a, b in zip(first, session.plan.bounds)), (first, session.plan.bounds))
+    session.close()
+info = media.probe(quiet)
+for start in (0, 3):
+    session = stream.Session(media.make_plan(info, media.QUALITIES["high"], info.audios[0]), str(work))
+    sound = sum((times(session, k, "a") for k in range(start, len(session.plan.bounds))), [])
+    check(f"HEVC, звук короче видео, с сегмента {start}: дальше тишина без разрывов", sound
+          and sound[0] < session.plan.bounds[start] + 0.03 and sound[-1] > 41.9
+          and all(abs(b - a - 1024 / 48000) < 0.001 for a, b in zip(sound, sound[1:])), (sound[:1], sound[-1:]))
+    session.close()
 
 print("— Повреждённые файлы, сбои и замер скорости")
 info = media.probe(hevc)
@@ -163,21 +184,22 @@ def step(name: str, condition, timeout=30.0) -> None:
 
 says = lambda text: lambda: text in window.message.text()  # noqa: E731
 playing = lambda: player.state().state == "PLAYING"  # noqa: E731
+paused = lambda: tv.state == "PAUSED" and player.state().state == "PAUSED"  # noqa: E731  (программа узнаёт о паузе позже)
 step("приставка найдена по IP", lambda: window.device_box.count() == 1)
 window.add_paths([film, avi])
 step("дорожки прочитаны", lambda: window.audio_box.count() == 2 and window.sub_box.count() == 2)
 window.toggle()
 step("фильм пошёл", playing)
 window.toggle()
-step("пауза", lambda: tv.state == "PAUSED" and player.state().state == "PAUSED")
+step("пауза", paused)
 window.seek_to(30)
-step("перемотка на паузе не снимает с паузы", lambda: tv.state == "PAUSED" and tv.position == 30)
+step("перемотка на паузе не снимает с паузы", lambda: paused() and tv.position == player.state().position == 30)
 window.quality_box.setCurrentIndex(1)
 window.on_options_changed()
-step("смена качества на паузе тоже", lambda: len(tv.loads) == 2 and tv.state == "PAUSED")
+step("смена качества на паузе тоже", lambda: len(tv.loads) == 2 and paused())
 window.quality_box.setCurrentIndex(0)
 window.on_options_changed()
-wait(lambda: len(tv.loads) == 3 and tv.state == "PAUSED")
+step("и обратно", lambda: len(tv.loads) == 3 and paused())
 tv.loads[:] = tv.loads[:1]
 window.toggle()
 step("продолжение", playing)
@@ -243,6 +265,83 @@ step("без шифрования: связь восстановилась", lam
 window.stop()
 step("без шифрования: стоп", lambda: not tv.app and not player.active)
 
+print("— Передумали, не вышло, исправили файл")
+real_probe, real_address, gate = media.probe, ui.address_for, threading.Event()
+media.probe = lambda path: (path != mp4 or gate.wait(30)) and real_probe(path)
+count = len(tv.loads)
+window.play_path(mp4)
+window.play_path(film, 30)
+step("пока файл читался, выбрали другой", lambda: playing() and window.streamer.path == film)
+gate.set()
+wait(lambda: False, 3)
+check("прочитанный с опозданием файл его не вытеснил", len(tv.loads) == count + 1 and window.streamer.path == film)
+window.streamer.infos.pop(mp4)
+gate.clear()
+window.play_path(mp4)
+window.stop()
+gate.set()
+wait(lambda: False, 3)
+check("после «Стоп» он тоже не запускается", len(tv.loads) == count + 1 and not player.active and not tv.app)
+media.probe = real_probe
+ui.address_for = lambda host: time.sleep(1.5) or real_address(host)
+window.play_path(film)
+wait(says("Подключаюсь"))
+window.stop()
+wait(lambda: False, 3)
+check("«Стоп» во время подключения отменяет запуск", len(tv.loads) == count + 1 and not player.active)
+ui.address_for = real_address
+
+bad = work / "bad.srt"
+bad.write_text("это не субтитры", encoding="utf-8")
+window.play_path(film, 30)
+step("фильм пошёл", playing)
+info = window.streamer.infos[mp4]
+info.subs.append(media.external_sub(str(bad)))
+window.choice(info)["sub"] = str(bad)
+window.play_path(mp4)
+step("следующий не запустился из-за битых субтитров", says("Не удалось прочитать субтитры"))
+wait(lambda: False, 1)
+check("прежний идёт дальше, окно показывает его", playing() and window.now.text() == Path(film).name
+      and 30 <= window.position < 60, (window.now.text(), window.position))
+for text in ("Исправлено", "Исправлено ещё раз"):
+    bad.write_text(f"1\n00:00:01,000 --> 00:00:20,000\n{text}\n", encoding="utf-8")
+    count = len(tv.loads)
+    window.play_path(mp4)
+    step("исправленные субтитры подхватились", lambda: len(tv.loads) == count + 1 and playing()
+         and tv.loads[-1]["media"].get("tracks"))
+    vtt = window.streamer.session.vtt
+    check("и это новый текст", vtt and text in (work / window.streamer.workdir / vtt).read_text(encoding="utf-8").splitlines(), vtt)
+window.play_path(film, 30)
+step("фильм пошёл", lambda: playing() and window.streamer.path == film)
+bad.write_text("снова не субтитры", encoding="utf-8")
+window.play_path(mp4)
+step("следующий снова не запустился", says("Не удалось прочитать субтитры"))
+store.positions[film] = 70
+window.seek_to(85)
+wait(lambda: False, 0.7)
+window.position, window.hold_until = 70.0, time.monotonic() + 60   # будто программа не знает, что фильм уже в конце
+step("но конец прежнего замечен, включился файл после него", lambda: playing() and window.streamer.path == avi, 45)
+check("досмотренный фильм не предлагают продолжить", film not in store.positions, store.positions)
+window.stop()
+step("стоп", lambda: not tv.app and not player.active)
+
+folder, home = work / "папка", os.getcwd()
+(folder / "archive.mkv").mkdir(parents=True)
+shutil.copy(pair[0], folder / "серия.mp4")
+count = window.list.count()
+window.add_paths([str(folder)])
+check("папка с именем как у видео в список не попала", window.list.count() == count + 1, window.list.count() - count)
+os.chdir(folder)
+window.clear()
+window.add_paths(["серия.mp4"])
+os.chdir(home)
+window.play_item(window.list.item(0))
+step("файл, заданный относительным путём, пошёл", playing)
+window.stop()
+wait(lambda: not tv.app)
+window.clear()
+window.add_paths([film, avi])
+
 print("— Плохая сеть и большие файлы")
 window.PATIENCE = 2.0
 heavy = make("Тяжёлый.mkv", *video("1280x720", 120), *tone(440, 120), "-vf", "noise=alls=30:allf=t", "-c:v", "libx264",
@@ -253,14 +352,16 @@ session = lambda: window.streamer.session  # noqa: E731
 
 
 def forget_speed() -> None:
-    """Новый замер скорости: недокачанный при прежней скорости сегмент допишется в старый."""
+    """Новый замер скорости. Сегмент, который сейчас в пути, допишется в старый, поэтому ждём паузы между ними:
+    иначе программа узнает новую скорость на сегмент позже и успеет перезапустить фильм."""
+    wait(lambda: not window.streamer.server.meter._active)
     window.streamer.server.meter = stream.Meter()
 
 
 window.play_path(heavy_avi)
 step("тяжёлый фильм пошёл", playing)
-count, tv.bandwidth = len(tv.loads), 6_000_000
 forget_speed()
+count, tv.bandwidth = len(tv.loads), 6_000_000
 step("сеть просела — битрейт снижен на ходу", lambda: session().rate < 4_500_000, 60)
 wait(lambda: False, 12)
 stalls = tv.stalls
@@ -317,6 +418,17 @@ window.play_path(film, 10)
 step("субтитры достаются долго — фильм идёт без них", lambda: len(tv.loads) == count + 1 and playing(), 3.5)
 step("об этом сказано", says("появятся чуть позже"), 2)
 step("и подключаются, когда готовы", lambda: len(tv.loads) == count + 2 and playing() and tv.loads[-1]["media"].get("tracks"))
+window.streamer._text_subs.__func__.__defaults__ = (0.05,)
+media.extract_subs = lambda *args: time.sleep(0.5) or slow(*args)
+ui.address_for = lambda host: time.sleep(1.5) or real_address(host)
+window.streamer.subs.clear()
+count = len(tv.loads)
+window.play_path(film, 10)
+step("субтитры, готовые ещё до запуска, не потерялись", lambda: len(tv.loads) > count and playing()
+     and tv.loads[-1]["media"].get("tracks"))
+wait(lambda: False, 3)
+check("лишних перезапусков нет", len(tv.loads) <= count + 2, len(tv.loads) - count)
+ui.address_for = real_address
 check("ошибок у проигрывателя нет", not tv.problems, tv.problems)
 window.stop()
 wait(lambda: not tv.app)

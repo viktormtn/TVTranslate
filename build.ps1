@@ -2,7 +2,9 @@
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 $python = '.\.venv\Scripts\python.exe'
-if (-not (Test-Path '.\ffmpeg\ffmpeg.exe')) { throw 'Нет папки ffmpeg с ffmpeg.exe и ffprobe.exe' }
+foreach ($tool in 'ffmpeg.exe', 'ffprobe.exe') {
+    if (-not (Test-Path ".\ffmpeg\$tool")) { throw "Нет файла ffmpeg\$tool" }
+}
 
 $env:QT_QPA_PLATFORM = 'offscreen'
 & $python -c "from PySide6.QtWidgets import QApplication; a = QApplication([]); from tvcast.app import app_icon; assert app_icon().pixmap(256, 256).save('icon.ico')"

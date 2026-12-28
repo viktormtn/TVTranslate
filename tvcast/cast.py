@@ -227,10 +227,14 @@ class TvPlayer:
             answer.update(sent=sent, type=(response or {}).get("type"), reason=(response or {}).get("reason"))
             done.set()
 
-        cast.media_controller.play_media(
-            master, "application/x-mpegurl", title=title, current_time=position, stream_type="BUFFERED",
-            autoplay=not paused,
-            media_info=media_info, callback_function=finished, **extra)
+        try:
+            cast.media_controller.play_media(
+                master, "application/x-mpegurl", title=title, current_time=position, stream_type="BUFFERED",
+                autoplay=not paused,
+                media_info=media_info, callback_function=finished, **extra)
+        except Exception:
+            self._url = None   # связь пропала, команда не ушла
+            raise
         if not done.wait(60) or not answer["sent"]:
             self._url = None
             log.error("LOAD was not accepted: %s", answer)

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import struct
 import subprocess
@@ -108,6 +109,7 @@ class MediaInfo:
     level: int
     pix_fmt: str
     video_index: int
+    video_number: int  # какая это видеодорожка по счёту
     width: int         # размеры кадра на экране: с учётом поворота и пропорций пикселя
     height: int
     square_pixels: bool
@@ -116,6 +118,7 @@ class MediaInfo:
     interlaced: bool
     hdr: bool
     dolby_vision_only: bool
+    stamp: tuple       # отпечаток файла на момент чтения
     audios: list[AudioTrack] = field(default_factory=list)
     subs: list[SubTrack] = field(default_factory=list)
 
@@ -136,7 +139,17 @@ def _num(value, default=0.0) -> float:
         return default
 
 
+def stamp(path: str) -> tuple:
+    """Отпечаток файла: меняется, если файл докачали, исправили или заменили."""
+    try:
+        stat = os.stat(path)
+    except OSError:
+        return ()
+    return stat.st_size, stat.st_mtime_ns
+
+
 def probe(path: str) -> MediaInfo:
+    before = stamp(path)
     if not Path(path).is_file():
         raise MediaError("Файл не найден. Возможно, его переместили или отключили диск.")
     try:
@@ -197,10 +210,11 @@ def probe(path: str) -> MediaInfo:
         path=path, container=fmt.get("format_name", ""), duration=duration,
         start_time=_num(fmt.get("start_time")), codec=v.get("codec_name") or "?", profile=v.get("profile") or "",
         level=int(_num(v.get("level"))), pix_fmt=v.get("pix_fmt") or "", video_index=v["index"],
+        video_number=sum(s.get("codec_type") == "video" and s["index"] < v["index"] for s in streams),
         width=width, height=height, square_pixels=square and rotation == 0, fps=fps, bitrate=bitrate,
         interlaced=v.get("field_order") in ("tt", "bb", "tb", "bt"),
         hdr=v.get("color_transfer") in ("smpte2084", "arib-std-b67") or dovi_only, dolby_vision_only=dovi_only,
-        audios=audios, subs=subs)
+        stamp=before, audios=audios, subs=subs)
 
 
 def find_external_subs(video: str) -> list[SubTrack]:
@@ -226,12 +240,12 @@ def keyframes(info: MediaInfo, timeout: float = 8.0) -> list[float]:
     times: list[float] = []
     if "matroska" in info.container:
         try:
-            times = matroska_cues(info.path)
+            times = matroska_cues(info.path, info.video_number)
         except (OSError, ValueError, IndexError, struct.error):
             times = []
     elif "mp4" in info.container:
         try:
-            times = mp4.file_keyframes(info.path)
+            times = mp4.file_keyframes(info.path, info.video_number)
         except (OSError, ValueError, IndexError, TypeError, struct.error):
             times = []
     if not times:
@@ -279,8 +293,8 @@ def _children(buf: bytes):
         pos += size
 
 
-def matroska_cues(path: str) -> list[float]:
-    """Индекс (Cues) из MKV/WebM: список ключевых кадров без чтения всего файла."""
+def matroska_cues(path: str, number: int = 0) -> list[float]:
+    """Индекс (Cues) из MKV/WebM: ключевые кадры видеодорожки (number — какой по счёту) без чтения всего файла."""
     with open(path, "rb") as f:
         def header(at: int) -> tuple[int, int, int]:
             f.seek(at)
@@ -327,12 +341,12 @@ def matroska_cues(path: str) -> list[float]:
     for ident, value in _children(found.get(0x1549A966, b"")):
         if ident == 0x2AD7B1:
             scale = int.from_bytes(value, "big")
-    video_track = None
+    videos = []
     for ident, value in _children(found.get(0x1654AE6B, b"")):
         entry = dict(_children(value)) if ident == 0xAE else {}
-        if video_track is None and entry.get(0x83) == b"\x01":
-            video_track = int.from_bytes(entry[0xD7], "big")
-    times = []
+        if entry.get(0x83) == b"\x01":
+            videos.append(int.from_bytes(entry[0xD7], "big"))
+    video_track, times = videos[number], []
     for ident, value in _children(found.get(0x1C53BB6B, b"")):
         if ident != 0xBB:
             continue
@@ -557,7 +571,7 @@ def _decode_text(raw: bytes) -> str:
 
 def extract_subs(info: MediaInfo, track: SubTrack, workdir: str, burn: bool) -> str:
     """Готовит текстовые субтитры: .vtt для показа приставкой или .ass для вшивания. Возвращает имя файла."""
-    name = f"sub_{abs(hash((info.path, track.key))):x}." + ("ass" if burn else "vtt")
+    name = f"sub_{abs(hash((info.path, track.key, stamp(track.path or info.path)))):x}." + ("ass" if burn else "vtt")
     target = Path(workdir) / name
     if target.exists():
         return name
